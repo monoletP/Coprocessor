@@ -131,6 +131,24 @@ inline float fp8_to_float(uint8_t byte, const Narrow &from) {
   return byte & 0x80 ? -value : value;
 }
 
+// A float of 4 bits as a single, which holds every one of them exactly.
+inline float e2m1_to_float(uint8_t nibble) {
+  static constexpr float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float value = mag[nibble & 0x7];
+  return nibble & 0x8 ? -value : value;
+}
+
+// Scales an MXFP4 block sum by the two E8M0 exponents (bias 127, 0xff is NaN)
+inline float e8m0_scale(float block_sum, uint8_t sa, uint8_t sb) {
+  if (sa == 0xff || sb == 0xff) {
+    float nan;
+    const uint32_t bits = 0x7fc00000u;
+    std::memcpy(&nan, &bits, sizeof nan);
+    return nan;
+  }
+  return std::ldexp(block_sum, (static_cast<int>(sa) - 127) + (static_cast<int>(sb) - 127));
+}
+
 // An operation's NaN as x86's SSE gives it, which golden's values came from: a NaN `first` operand quieted, else a NaN
 // `second`, else the result. The units name the operand golden's build put first, so a NaN is the same bit for bit.
 template <class F>
