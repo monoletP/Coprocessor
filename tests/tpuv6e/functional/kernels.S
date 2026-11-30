@@ -43,6 +43,30 @@
 # Elements of 16 bits, which the unit refuses: its operands are words.
     mxu_operand k_mxu_push_16, 0x1, 16
 
+# MXFP4 operands (sf.vc.vv 0, 1, 2): a0 = packed E2M1 words, a1 = E8M0 scale word, a2 = vl (4 words = 32 E2M1),
+# a3 = rd[4:0] (array in [3:0], LATCH = 16 for vmatmul_mx).
+.macro mxu_mx name, p
+    .globl \name
+\name:
+    vsetvli t0, a2, e32, m1, ta, ma
+    vle32.v v8, (a0)
+    vle32.v v10, (a1)
+    la      t1, 1f
+    slli    t3, a3, 3
+    add     t1, t1, t3
+    jr      t1
+1:
+  .irp field, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    sf.vc.vv \p, \field, v8, v10
+    j       2f
+  .endr
+2:  mv      a0, t0
+    ret
+.endm
+    mxu_mx k_mxu_prep_mx, 0x2
+    mxu_mx k_mxu_push_mx, 0x1
+    mxu_mx k_mxu_matmul_mx, 0x0
+
 # Its vpop (sf.vc.v.i 2) into the destination: the field, 0 to 15, [1:0] the format, [2] the half of the columns and
 # [3] the next array's rows added.
 # The array it pops is sf.vc.v.i's rs2, which names no register: 0 unless said.

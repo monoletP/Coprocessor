@@ -1,6 +1,6 @@
 // The matrix unit of libtpuv6e.so against a formula: an array of 2 x LANES columns, an operand of two registers, words
 // of a single, two bfloat16 rows, four int8 or four E4M3, weights staged half the depth at a time, results popped half
-// at a time. Usage: mxu [arrays | arrays-add | arrays-add-int8 | int8 | e4m3 | e5m2 | what the model refuses]; arrays and
+// at a time. Usage: mxu [arrays | arrays-add | arrays-add-int8 | int8 | e4m3 | e5m2 | mxfp4 | what the model refuses]; arrays and
 // arrays-add: tpu_mxu_units: 2; int8: words
 // of four int8 rows, popped as int32; e4m3, e5m2: words of four 8-bit float rows, E5M2 named by rd[4].
 #include "common.h"
@@ -10,6 +10,7 @@
 kernel_with k_mxu_matmul_32, k_mxu_push_32, k_mxu_prep_32, k_mxu_pop_32, k_mxu_push_16;
 kernel_with k_mxu_matmul_32_a1, k_mxu_push_32_a1, k_mxu_prep_32_a1, k_mxu_pop_32_a1, k_mxu_matmul_32_a2;
 kernel_with k_mxu_matmul_32_e5m2, k_mxu_push_32_e5m2, k_mxu_prep_32_e5m2;
+kernel_with k_mxu_matmul_mx, k_mxu_push_mx, k_mxu_prep_mx;
 // The array the helpers below work on: its kernels, and the weights it holds as this program models them.
 static unsigned array_on;
 static kernel_with *const matmuls[] = {k_mxu_matmul_32, k_mxu_matmul_32_a1, k_mxu_matmul_32_e5m2};
@@ -22,6 +23,7 @@ static kernel_with *const pops[] = {k_mxu_pop_32, k_mxu_pop_32_a1, k_mxu_pop_32}
 #define k_vpop (pops[array_on])
 
 #define IN 0ul
+#define SCALE_IN 2048ul
 #define OUT 4096ul
 #define WIDTH (2 * LANES)
 #define SLAB 2u
@@ -200,6 +202,14 @@ static int refused(const char *which) {
     k_vpop(0, spad(0, OUT), 1, ADDED, 0);
   } else if (!strcmp(which, "array")) {     // a vmatmul for array 2 on a machine of two
     k_mxu_matmul_32_a2(spad(0, IN), 0, 1, SINGLE, 0);
+  } else if (!strcmp(which, "mx-vl")) {     // MXFP4 block with vl != 4
+    k_mxu_prep_mx(spad(0, IN), spad(0, SCALE_IN), 2, 0, 0);
+  } else if (!strcmp(which, "mx-push")) {   // vmatpush_mx without vmatprep_mx
+    k_mxu_push_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0);
+  } else if (!strcmp(which, "mx-latch")) {  // vmatmul_mx LATCH=0 before any latch
+    k_mxu_matmul_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0);
+  } else if (!strcmp(which, "mx-rd4")) {    // vmatpush_mx with reserved rd[4] set
+    k_mxu_push_mx(spad(0, IN), spad(0, SCALE_IN), 4, 16, 0);
   }
   puts("it ran");
   return 0;
@@ -350,6 +360,156 @@ static int fp8(unsigned format) {
   return wrong != 0;
 }
 
+static float e2m1_val(uint8_t nibble) {
+  static const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float v = mag[nibble & 7u];
+  return (nibble & 8u) ? -v : v;
+}
+static float e8m0_apply(float sum, uint8_t sa, uint8_t sb) {
+  if (sa == 0xff || sb == 0xff) {
+    const uint32_t bits = 0x7fc00000u;
+    float nan;
+    memcpy(&nan, &bits, sizeof nan);
+    return nan;
+  }
+  const int exp = ((int)sa - 127) + ((int)sb - 127);
+  const uint32_t scale_bits = (uint32_t)(127 + exp) << 23;
+  float scale;
+  memcpy(&scale, &scale_bits, sizeof scale);
+  return sum * scale;
+}
+static void place_mx(const uint8_t (*packed)[16], const uint8_t *scales, unsigned first) {
+  for (unsigned lane = 0; lane < LANES; lane++) {
+    memcpy(spad(lane, IN), packed[first + lane], 16);
+    *(uint32_t *)spad(lane, SCALE_IN) = scales[first + lane];
+  }
+}
+static void mx_push_block(const uint8_t (*b)[16], const uint8_t *sb) {
+  place_mx(b, sb, LANES);
+  if (k_mxu_prep_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0) != 4) puts("vmatprep_mx did not take 4 words");
+  place_mx(b, sb, 0);
+  if (k_mxu_push_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0) != 4) puts("vmatpush_mx did not take 4 words");
+}
+static void mx_matmul_block(const uint8_t (*a)[16], const uint8_t *sa, unsigned latch) {
+  place_mx(a, sa, 0);
+  if (k_mxu_matmul_mx(spad(0, IN), spad(0, SCALE_IN), 4, latch ? 16 : 0, 0) != 4)
+    puts("vmatmul_mx did not take 4 words");
+}
+static void mx_pop_block(float out[LANES][WIDTH]) {
+  for (unsigned half = 0; half < 2; half++) {
+    if (k_vpop(0, spad(0, OUT), LANES, half ? UPPER : 0, 0) != LANES) puts("vpop did not take LANES rows");
+    for (unsigned lane = 0; lane < LANES; lane++)
+      for (unsigned row = 0; row < LANES; row++)
+        out[row][half * LANES + lane] = *(float *)spad(lane, OUT + 4 * row);
+  }
+}
+static float mx_ref(const uint8_t a[16], uint8_t sa, const uint8_t b[16], uint8_t sb) {
+  float sum = 0.0f;
+  for (unsigned byte = 0; byte < 16; byte++) {
+    sum += e2m1_val(a[byte] & 0xfu) * e2m1_val(b[byte] & 0xfu);
+    sum += e2m1_val((a[byte] >> 4) & 0xfu) * e2m1_val((b[byte] >> 4) & 0xfu);
+  }
+  return e8m0_apply(sum, sa, sb);
+}
+static unsigned mx_check(const float got[LANES][WIDTH], const float want[LANES][WIDTH], const char *tag) {
+  unsigned wrong = 0;
+  for (unsigned row = 0; row < LANES; row++)
+    for (unsigned col = 0; col < WIDTH; col++, checked++) {
+      const uint32_t g = bits_of(got[row][col]), w = bits_of(want[row][col]);
+      if (g != w) {
+        if (!wrong) printf("%s row %u col %u: got %g (0x%08x), want %g (0x%08x)\n",
+                           tag, row, col, (double)got[row][col], g, (double)want[row][col], w);
+        wrong++;
+      }
+    }
+  return wrong;
+}
+
+static int mxfp4(void) {
+  uint8_t a[2][LANES][16], b[2][WIDTH][16], sa[2][LANES], sb[2][WIDTH];
+  float got0[LANES][WIDTH], got1[LANES][WIDTH], got_sum[LANES][WIDTH], want[LANES][WIDTH];
+  unsigned wrong = 0;
+
+  // 1. K=32 single block with random E2M1 nibbles and per-row/per-column E8M0 scales.
+  for (unsigned m = 0; m < LANES; m++) {
+    sa[0][m] = (uint8_t)(125 + random_below(6));
+    for (unsigned j = 0; j < 16; j++) a[0][m][j] = (uint8_t)random_below(256);
+  }
+  for (unsigned n = 0; n < WIDTH; n++) {
+    sb[0][n] = (uint8_t)(125 + random_below(6));
+    for (unsigned j = 0; j < 16; j++) b[0][n][j] = (uint8_t)random_below(256);
+  }
+  mx_push_block(b[0], sb[0]);
+  mx_matmul_block(a[0], sa[0], 1);
+  mx_pop_block(got0);
+  for (unsigned m = 0; m < LANES; m++)
+    for (unsigned n = 0; n < WIDTH; n++) want[m][n] = mx_ref(a[0][m], sa[0][m], b[0][n], sb[0][n]);
+  wrong += mx_check(got0, want, "k32");
+
+  // 2a. K=64 fixed vector: all E2M1 = +1.0 (0x22), scales (127, 127) -> 32 and (128, 129) -> 256; sum = 288.
+  memset(a, 0x22, sizeof a);
+  memset(b, 0x22, sizeof b);
+  memset(sa[0], 127, sizeof sa[0]);
+  memset(sb[0], 127, sizeof sb[0]);
+  memset(sa[1], 128, sizeof sa[1]);
+  memset(sb[1], 129, sizeof sb[1]);
+  mx_push_block(b[0], sb[0]);
+  mx_matmul_block(a[0], sa[0], 1);
+  mx_push_block(b[1], sb[1]);
+  mx_matmul_block(a[1], sa[1], 1);
+  mx_pop_block(got0);
+  mx_pop_block(got1);
+  for (unsigned m = 0; m < LANES; m++)
+    for (unsigned n = 0; n < WIDTH; n++) {
+      got_sum[m][n] = got0[m][n] + got1[m][n];
+      want[m][n] = 288.0f;
+    }
+  wrong += mx_check(got_sum, want, "k64-fixed");
+
+  // 3. Same latched weights (block 1: b=0x22, sb=129 -> 4.0) with LATCH=0 and changed A scale (130 -> 8.0): 1024.0.
+  memset(sa[1], 130, sizeof sa[1]);
+  mx_matmul_block(a[1], sa[1], 0);
+  mx_pop_block(got1);
+  for (unsigned m = 0; m < LANES; m++)
+    for (unsigned n = 0; n < WIDTH; n++) want[m][n] = 1024.0f;
+  wrong += mx_check(got1, want, "reuse-a-scale");
+
+  // 2b. K=64 random two blocks with changing scales per block/row/column.
+  for (unsigned blk = 0; blk < 2; blk++) {
+    for (unsigned m = 0; m < LANES; m++) {
+      sa[blk][m] = (uint8_t)(124 + random_below(7));
+      for (unsigned j = 0; j < 16; j++) a[blk][m][j] = (uint8_t)random_below(256);
+    }
+    for (unsigned n = 0; n < WIDTH; n++) {
+      sb[blk][n] = (uint8_t)(124 + random_below(7));
+      for (unsigned j = 0; j < 16; j++) b[blk][n][j] = (uint8_t)random_below(256);
+    }
+  }
+  mx_push_block(b[0], sb[0]);
+  mx_matmul_block(a[0], sa[0], 1);
+  mx_pop_block(got0);
+  mx_push_block(b[1], sb[1]);
+  mx_matmul_block(a[1], sa[1], 1);
+  mx_pop_block(got1);
+  for (unsigned m = 0; m < LANES; m++)
+    for (unsigned n = 0; n < WIDTH; n++) {
+      got_sum[m][n] = got0[m][n] + got1[m][n];
+      want[m][n] = mx_ref(a[0][m], sa[0][m], b[0][n], sb[0][n]) + mx_ref(a[1][m], sa[1][m], b[1][n], sb[1][n]);
+    }
+  wrong += mx_check(got_sum, want, "k64-rand");
+
+  // 4. E8M0 0xff (NaN) scale on row 0.
+  sa[1][0] = 0xff;
+  mx_matmul_block(a[1], sa[1], 0);
+  mx_pop_block(got1);
+  for (unsigned m = 0; m < LANES; m++)
+    for (unsigned n = 0; n < WIDTH; n++) want[m][n] = mx_ref(a[1][m], sa[1][m], b[1][n], sb[1][n]);
+  wrong += mx_check(got1, want, "e8m0-nan");
+
+  printf("mxu mxfp4: %u of %u elements as the formula says\n", checked - wrong, checked);
+  return wrong != 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "arrays")) return arrays();
   if (argc == 2 && !strcmp(argv[1], "arrays-add")) return arrays_add(BF16);
@@ -357,6 +517,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "int8")) return int8();
   if (argc == 2 && !strcmp(argv[1], "e4m3")) return fp8(E4M3);
   if (argc == 2 && !strcmp(argv[1], "e5m2")) return array_on = 2, fp8(E5M2);
+  if (argc == 2 && !strcmp(argv[1], "mxfp4")) return mxfp4();
   if (argc == 2) return refused(argv[1]);
   enum { M = 16 };
   static float a[M][WIDTH], low[M][WIDTH], b[3][WIDTH][WIDTH], slab[SLAB][WIDTH];

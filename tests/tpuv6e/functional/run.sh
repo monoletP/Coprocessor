@@ -79,6 +79,14 @@ if [ "$rc" = 0 ]; then printf 'PASS'; else printf 'FAIL'; failed=1; fi
 echo "  words of four E5M2 rows (format 2, rd[4]), a tile pushed four rows at a time and latched: $(tail -n1 "$OUT/mxu-e5m2.out") (exit $rc)"
 refused e5m2-format "tpu: vmatprep: rd[4] names E5M2, and format 0 is no 8-bit float"
 
+on_model mxu-mxfp4 -- mxu mxfp4; rc=$?
+if [ "$rc" = 0 ]; then printf 'PASS'; else printf 'FAIL'; failed=1; fi
+echo "  MXFP4 K=32, K=64 (32+256=288 & random), LATCH=0 A-scale change, and E8M0 NaN: $(tail -n1 "$OUT/mxu-mxfp4.out") (exit $rc)"
+refused mx-vl "tpu: vmatprep_mx: an MXFP4 block is 4 words (32 E2M1 elements), not 2"
+refused mx-push "tpu: vmatpush_mx: no vmatprep_mx of its upper half came before it"
+refused mx-latch "tpu: vmatmul_mx: no MXFP4 weights were latched before it, and it does not latch"
+refused mx-rd4 "tpu: vmatpush_mx: rd[4] is reserved (latch is for vmatmul_mx only)"
+
 echo "-- the matrix unit with tpu_mxu_units: 2"
 { cat "$MACHINE/machine.yml"; echo "tpu_mxu_units: 2"; } > "$OUT/machine-mxu2.yml"
 MACHINE_YML="$OUT/machine-mxu2.yml" on_model mxu-arrays -- mxu arrays; rc=$?
