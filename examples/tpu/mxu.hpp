@@ -51,12 +51,16 @@ class Mxu : public Component {
   // Rows that enter the line together: a word of four rows at most.
   static constexpr uint32_t LINE_ROWS = 4;
   static uint32_t rows_in_word(uint32_t field) { return (field & FORMAT) == 3 ? 2 : (field & FORMAT) ? 4 : 1; }
-  static uint32_t array_of(const vcix_insn &insn) { return is_pop(insn) ? cp::rs2(insn) : cp::rd(insn) & ARRAY; }
+  static constexpr uint32_t MX_ARRAY = 0x7, MX_HOLD = 0x8, MX_LATCH = 0x10;
+  static uint32_t array_of(const vcix_insn &insn) {
+    return is_pop(insn) ? cp::rs2(insn) : cp::rd(insn) & (is_mx(insn) ? MX_ARRAY : ARRAY);
+  }
   static constexpr uint64_t MAX_ARRAYS = 16;
-  static constexpr uint32_t MX_LATCH = 0x10;
   static constexpr uint32_t MX_WORDS = 4;
   static constexpr uint32_t MX_BLOCK_K = 32;
   static constexpr uint32_t KIND_MXFP4 = 8;
+  // MXFP4 rows entering the line a cycle (K=32): 32 matches FP8 MAC throughput, 64 is 2x FP8.
+  static constexpr uint32_t MX_LINE_ROWS = 64;
 
   // The first tpu_mxu_units arrays are made here, their blocks the component's; an array's line defaults to its
   // width + depth - 1 stages. insns() takes as many a cycle as the slots and pops can carry out, twice that deep.
@@ -92,7 +96,7 @@ class Mxu : public Component {
     if (stages < 1 || stages > UINT32_MAX)
       throw cp::ConfigError(DELAY_KEY, config.get(DELAY_KEY), "is not a delay in cycles");
     insns().configure(2 * (slots + arrays), slots + arrays);
-    uint32_t widest = 1;
+    uint32_t widest = word_a_cycle_ ? MX_LINE_ROWS : 1;
     for (uint32_t format = 0; format <= FORMAT; format++) widest = std::max(widest, rows_a_cycle(format));
     entry_.set_width(widest * arrays);
     rows_.set_capacity(counted_rows(word_a_cycle_) * arrays);
@@ -159,13 +163,14 @@ class Mxu : public Component {
   struct Values {
     Rows upper[2];
     Rows staged, active;
-    Rows upper_mx, staged_mx, active_mx;
+    Rows upper_mx, staged_mx, active_mx, acc_mx;
     std::vector<uint8_t> upper_mx_scale, staged_mx_scale, active_mx_scale;
   };
   // A row's outputs: whether its inputs were int8, and (Spike) each column's 32 bits, a single's or an int32's.
   struct Out {
     bool int8 = false;
     std::vector<uint32_t> bits;
+    bool drop = false;
   };
   // A row in an input queue: its outputs, and on the first row of an entry the rows that enter the line with it.
   struct Input {
@@ -175,7 +180,7 @@ class Mxu : public Component {
   // An entry of a line: rows entered and left together.
   struct Word {
     uint32_t rows;
-    Out out[LINE_ROWS];
+    std::vector<Out> out;
   };
   // One array: its issue slots, one instruction a cycle each; its queues and line, named array<i>_<block>; its state,
   // its values, and the rows in its line.
@@ -203,15 +208,18 @@ class Mxu : public Component {
     uint64_t flow(Port &entry, Counter &rows_in, uint32_t counted) {
       if (line.length()) {
         const uint32_t rows = line.front().rows;
-        if (lower.available() >= rows && (!upper || upper->available() >= rows)) {
+        const bool drop = line.front().out[0].drop;
+        if (drop || (lower.available() >= rows && (!upper || upper->available() >= rows))) {
           Word w = line.pop();
-          for (uint32_t k = 0; k < rows; k++)
-            if ((upper && !upper->push(w.out[k])) || !lower.push(std::move(w.out[k]))) std::abort();
+          if (!drop) {
+            for (uint32_t k = 0; k < rows; k++)
+              if ((upper && !upper->push(w.out[k])) || !lower.push(std::move(w.out[k]))) std::abort();
+          }
           in_line -= rows;
         }
       }
       if (input.length() && line.available() && entry.utilize(input.front().word)) {
-        Word w{input.front().word, {}};
+        Word w{input.front().word, std::vector<Out>(input.front().word)};
         for (uint32_t k = 0; k < w.rows; k++) w.out[k] = input.pop().out;
         rows_in.add(std::min(w.rows, counted));
         in_line += w.rows;
@@ -535,29 +543,34 @@ class Mxu : public Component {
   // vmatmul_mx optionally latches staged MXFP4 weights/scales, then enqueues `lanes_` FP32 result rows.
   void matmul_mx(const Insn &insn, Array &a) {
     const bool latch = cp::rd(insn) & MX_LATCH;
-    const uint32_t word = std::min<uint32_t>(lanes_, word_a_cycle_ ? LINE_ROWS : 1);
+    const bool hold = cp::rd(insn) & MX_HOLD;
+    const uint32_t word = std::min<uint32_t>(lanes_, word_a_cycle_ ? MX_LINE_ROWS : 1);
     values([&](const Host &) {
       if (latch) a.values.active_mx = a.values.staged_mx, a.values.active_mx_scale = a.values.staged_mx_scale;
     });
     for (uint32_t row = 0; row < lanes_; row++) {
-      Input in{row % word ? 0u : std::min<uint32_t>(word, lanes_ - row), {false, {}}};
-      values([&](const Host &host) { in.out.bits = output_mx(host, insn, a, row); });
+      Input in{row % word ? 0u : std::min<uint32_t>(word, lanes_ - row), {false, {}, hold}};
+      values([&](const Host &host) { in.out.bits = output_mx(host, insn, a, row, hold); });
       if (!a.input.push(std::move(in))) std::abort();
     }
     a.state.latched_mx |= latch;
   }
   // Row `row` (= lane `row`) of a vmatmul_mx: K=32 E2M1 dot per column, scaled by A and B E8M0 scales.
-  std::vector<uint32_t> output_mx(const Host &host, const Insn &insn, const Array &array, uint32_t row) const {
-    const Values &v = array.values;
+  std::vector<uint32_t> output_mx(const Host &host, const Insn &insn, Array &array, uint32_t row, bool hold) const {
+    Values &v = array.values;
     const uint32_t lanes = host.lanes(), width = registers_ * lanes;
+    if (v.acc_mx.empty()) v.acc_mx.assign(lanes, Row(width, 0.0f));
     const Row a_row = mx_lane_row(host, row, cp::rs2(insn));
     const uint8_t sa = get<uint8_t>(host, row, cp::rs1(insn), 0);
-    std::vector<uint32_t> out(width);
+    std::vector<uint32_t> out(hold ? 0 : width);
     for (uint32_t column = 0; column < width; column++) {
       float sum = 0;
       for (uint32_t k = 0; k < MX_BLOCK_K; k++) sum = multiply_add(sum, a_row[k], v.active_mx[column][k]);
-      const float scaled = e8m0_scale(sum, sa, v.active_mx_scale[column]);
-      std::memcpy(&out[column], &scaled, sizeof scaled);
+      v.acc_mx[row][column] += e8m0_scale(sum, sa, v.active_mx_scale[column]);
+      if (!hold) {
+        std::memcpy(&out[column], &v.acc_mx[row][column], sizeof(float));
+        v.acc_mx[row][column] = 0.0f;
+      }
     }
     return out;
   }
