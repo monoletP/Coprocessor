@@ -34,7 +34,7 @@ class Mxu : public Component {
  public:
   // `name` is the component as its statistics report it; the model that holds the component says it.
   Mxu(cp::Coprocessor &cp, const char *name) : Component(cp, name) {
-    for (const cp::Encoding &e : {MATMUL, PUSH, PREP, POP, MATMUL_MX, PUSH_MX, PREP_MX}) register_insn(e);
+    for (const cp::Encoding &e : {MATMUL, PUSH, PREP, POP, MATMUL_MX, PUSH_MX, PREP_MX, SCALE_MX}) register_insn(e);
   }
 
   // The field at 19:15: [1:0] what a word holds (0 a single, 1 four int8, 2 four 8-bit floats, 3 two bfloat16), and
@@ -52,11 +52,15 @@ class Mxu : public Component {
   static constexpr uint32_t LINE_ROWS = 4;
   static uint32_t rows_in_word(uint32_t field) { return (field & FORMAT) == 3 ? 2 : (field & FORMAT) ? 4 : 1; }
   static constexpr uint32_t MX_ARRAY = 0x7, MX_HOLD = 0x8, MX_LATCH = 0x10;
+  // rd[4:3] of vmatscale_mx: which scale buffer to load (0 = W_LO, 1 = W_HI, 2 = A).
+  static constexpr uint32_t MX_SCALE_KIND = 0x18;
+  enum ScaleKind : uint32_t { SCALE_W_LO = 0, SCALE_W_HI = 1, SCALE_A = 2 };
   static uint32_t array_of(const vcix_insn &insn) {
     return is_pop(insn) ? cp::rs2(insn) : cp::rd(insn) & (is_mx(insn) ? MX_ARRAY : ARRAY);
   }
   static constexpr uint64_t MAX_ARRAYS = 16;
   static constexpr uint32_t MX_WORDS = 4;
+  static constexpr uint32_t MX_MAX_BLOCKS = 2;
   static constexpr uint32_t MX_BLOCK_K = 32;
   static constexpr uint32_t KIND_MXFP4 = 8;
   // MXFP4 rows entering the line a cycle (K=32): 32 matches FP8 MAC throughput, 64 is 2x FP8.
@@ -141,10 +145,11 @@ class Mxu : public Component {
   static constexpr cp::Encoding PREP{0x2A00305B, FORM, "vmatprep"};
   static constexpr cp::Encoding POP{0x0800305B, FORM, "vpop"};
 
-  // sf.vc.vv opcode 0, 1, 2
-  static constexpr cp::Encoding MATMUL_MX{0x2200005B, FORM, "vmatmul_mx"};
-  static constexpr cp::Encoding PUSH_MX{0x2600005B, FORM, "vmatpush_mx"};
-  static constexpr cp::Encoding PREP_MX{0x2A00005B, FORM, "vmatprep_mx"};
+  // sf.vc.xv opcodes 0, 1, 2, 3
+  static constexpr cp::Encoding MATMUL_MX{0x2200405B, FORM, "vmatmul_mx"};
+  static constexpr cp::Encoding PUSH_MX{0x2600405B, FORM, "vmatpush_mx"};
+  static constexpr cp::Encoding PREP_MX{0x2A00405B, FORM, "vmatprep_mx"};
+  static constexpr cp::Encoding SCALE_MX{0x2E00405B, FORM, "vmatscale_mx"};
 
  private:
   enum Operand : uint32_t { WEIGHTS, INPUTS };
@@ -157,6 +162,7 @@ class Mxu : public Component {
     bool pushed = false, latched = false;
     bool staged_int8 = false, active_int8 = false;
     bool pushed_mx = false, latched_mx = false;
+    uint32_t staged_mx_blocks = 0, active_mx_blocks = 0;
   };
   // One array's values (Spike): the upper half each operand's vmatprep holds; per column, of registers x lanes, its
   // weight at each depth as the pushes left them (staged) and as the last latch took them (active).
@@ -164,7 +170,8 @@ class Mxu : public Component {
     Rows upper[2];
     Rows staged, active;
     Rows upper_mx, staged_mx, active_mx, acc_mx;
-    std::vector<uint8_t> upper_mx_scale, staged_mx_scale, active_mx_scale;
+    std::vector<uint8_t> upper_mx_scale[MX_MAX_BLOCKS], staged_mx_scale[MX_MAX_BLOCKS], active_mx_scale[MX_MAX_BLOCKS];
+    std::vector<std::vector<uint8_t>> mx_scale_buf[3];
   };
   // A row's outputs: whether its inputs were int8, and (Spike) each column's 32 bits, a single's or an int32's.
   struct Out {
@@ -243,7 +250,9 @@ class Mxu : public Component {
   static bool is_pop(const vcix_insn &insn) { return is(insn, POP); }
   static bool e5m2(const vcix_insn &insn) { return !is_pop(insn) && (cp::rd(insn) & E5M2_RD); }
   // What an operand's words hold: the format, and E5M2 apart from E4M3 (4 + 2); its name.
-  static bool is_mx(const vcix_insn &insn) { return is(insn, MATMUL_MX) || is(insn, PUSH_MX) || is(insn, PREP_MX); }
+  static bool is_mx(const vcix_insn &insn) {
+    return is(insn, MATMUL_MX) || is(insn, PUSH_MX) || is(insn, PREP_MX) || is(insn, SCALE_MX);
+  }
   static uint32_t kind(const vcix_insn &insn) { return is_mx(insn) ? KIND_MXFP4 : (cp::rs1(insn) & FORMAT) | (e5m2(insn) ? 4 : 0); }
   static const char *kind_name(uint32_t kind) {
     static const char *const names[] = {"singles", "int8", "E4M3", "bfloat16", "", "", "E5M2", "", "MXFP4", "", "" , "", "", "", "", ""};
@@ -277,7 +286,7 @@ class Mxu : public Component {
   }
   // The name of the instruction, for error messages.
   static const char *insn_name(const vcix_insn &insn) {
-    for (const cp::Encoding &e : {MATMUL, PUSH, PREP, POP, MATMUL_MX, PUSH_MX, PREP_MX})
+    for (const cp::Encoding &e : {MATMUL, PUSH, PREP, POP, MATMUL_MX, PUSH_MX, PREP_MX, SCALE_MX})
       if (is(insn, e)) return e.name;
     return "?";
   }
@@ -300,26 +309,42 @@ class Mxu : public Component {
     }
     const State &s = arrays_[which]->state;
     if (is_mx(insn)) {
+      if (is(insn, SCALE_MX)) {
+        if (sew != 8) return no(why, "vmatscale_mx: E8M0 scales are bytes of 8 bits, not %u", sew);
+        const uint32_t sk = (cp::rd(insn) & MX_SCALE_KIND) >> 3;
+        if (sk > SCALE_A) return no(why, "vmatscale_mx: rd[4:3] %u names no scale buffer (0 W_LO, 1 W_HI, 2 A)", sk);
+        if (sk == SCALE_W_HI && registers_ < 2)
+          return no(why, "vmatscale_mx: W_HI names the upper half, which an array of lanes x lanes has not");
+        return true;
+      }
       const bool prep_mx = is(insn, PREP_MX), push_mx = is(insn, PUSH_MX);
       if (prep_mx && s.held[WEIGHTS]) return false;
       if (prep_mx && registers_ < 2)
         return no(why, "vmatprep_mx: an operand of an array of lanes x lanes is one register, with no upper half");
       if (sew != 32) return no(why, "%s: its elements are words of 32 bits, not of %u", what, sew);
-      if (insn.vl != MX_WORDS)
-        return no(why, "%s: an MXFP4 block is %u words (%u E2M1 elements), not %u", what, MX_WORDS, MX_BLOCK_K, insn.vl);
+      if (insn.vl != MX_WORDS && insn.vl != MX_MAX_BLOCKS * MX_WORDS)
+        return no(why, "%s: MXFP4 takes %u or %u words (%u or %u E2M1 elements), not %u", what, MX_WORDS,
+                  MX_MAX_BLOCKS * MX_WORDS, MX_BLOCK_K, MX_MAX_BLOCKS * MX_BLOCK_K, insn.vl);
       if ((prep_mx || push_mx) && (cp::rd(insn) & MX_LATCH))
         return no(why, "%s: rd[4] is reserved (latch is for vmatmul_mx only)", what);
+      const uint32_t blocks = insn.vl / MX_WORDS;
       if (prep_mx) return true;
       if (push_mx) {
         if (registers_ > 1 && !s.held[WEIGHTS]) return no(why, "vmatpush_mx: no vmatprep_mx of its upper half came before it");
         if (registers_ > 1 && s.kind[WEIGHTS] != KIND_MXFP4)
           return no(why, "vmatpush_mx: words of MXFP4, and the vmatprep before it held %s", kind_name(s.kind[WEIGHTS]));
+        if (registers_ > 1 && s.rows[WEIGHTS] != blocks * MX_BLOCK_K)
+          return no(why, "vmatpush_mx: %zu rows, and the vmatprep before it held %zu",
+                    static_cast<size_t>(blocks * MX_BLOCK_K), static_cast<size_t>(s.rows[WEIGHTS]));
         return true;
       }
       if (s.held[INPUTS]) return no(why, "vmatmul_mx: does not take a vmatprep of inputs");
       const bool latch = cp::rd(insn) & MX_LATCH;
       if (latch && !s.pushed_mx) return no(why, "vmatmul_mx: no MXFP4 weight was pushed before it");
       if (!latch && !s.latched_mx) return no(why, "vmatmul_mx: no MXFP4 weights were latched before it, and it does not latch");
+      const uint32_t weight_blocks = latch ? s.staged_mx_blocks : s.active_mx_blocks;
+      if (weight_blocks != blocks)
+        return no(why, "vmatmul_mx: %u blocks, and the %s weights have %u", blocks, latch ? "staged" : "active", weight_blocks);
       return true;
     }
     const bool prep = is(insn, PREP), push = is(insn, PUSH);
@@ -395,11 +420,13 @@ class Mxu : public Component {
       return true;
     }
     if (is_mx(insn)) {
-      const bool weights = is(insn, PUSH_MX) || is(insn, PREP_MX);
+      const bool weights = is(insn, PUSH_MX) || is(insn, PREP_MX) ||
+                           (is(insn, SCALE_MX) && ((cp::rd(insn) & MX_SCALE_KIND) >> 3) != SCALE_A);
       Port &slot = weights ? a.weight_issue : a.input_issue;
       if (!issue_.available() || (is(insn, MATMUL_MX) && a.input.available() < lanes_) || !slot.utilize(1) || !issue_.utilize(1))
         return false;
-      if (is(insn, PREP_MX)) prep_mx(insn, a);
+      if (is(insn, SCALE_MX)) scale_mx(insn, a);
+      else if (is(insn, PREP_MX)) prep_mx(insn, a);
       else if (is(insn, PUSH_MX)) push_mx(insn, a);
       else matmul_mx(insn, a);
       complete(insn);
@@ -503,50 +530,77 @@ class Mxu : public Component {
     }
     return out;
   }
-  // The 32 E2M1 values of an MXFP4 block (16 bytes, low nibble first) in one lane of `reg`.
-  static Row mx_lane_row(const Host &host, uint32_t lane, uint32_t reg) {
-    Row row(MX_BLOCK_K);
-    for (uint32_t b = 0; b < MX_BLOCK_K / 2; b++) {
+  // The 32 E2M1 values per MXFP4 block (16 bytes, low nibble first) in one lane of `reg`.
+  static Row mx_lane_row(const Host &host, uint32_t lane, uint32_t reg, uint32_t blocks) {
+    Row row(blocks * MX_BLOCK_K);
+    for (uint32_t b = 0; b < blocks * (MX_BLOCK_K / 2); b++) {
       const uint8_t byte = get<uint8_t>(host, lane, reg, b);
       row[2 * b] = e2m1_to_float(byte & 0x0f);
       row[2 * b + 1] = e2m1_to_float((byte >> 4) & 0x0f);
     }
     return row;
   }
-  // vmatprep_mx holds the upper N-column half of an MXFP4 weight block and its E8M0 scales.
-  void prep_mx(const Insn &insn, Array &a) {
-    a.state.held[WEIGHTS] = true, a.state.rows[WEIGHTS] = MX_BLOCK_K, a.state.kind[WEIGHTS] = KIND_MXFP4;
+  // Scale byte from a loaded MXFP4 scale buffer, defaulting to 127 (2^0 = 1.0) if unpopulated (e.g. zero-padded upper half).
+  static uint8_t mx_scale_at(const Values &v, ScaleKind sk, uint32_t lane, uint64_t index) {
+    const auto &buf = v.mx_scale_buf[sk];
+    return lane < buf.size() && index < buf[lane].size() ? buf[lane][index] : 127;
+  }
+  // vmatscale_mx loads `vl` E8M0 scale bytes per lane into the named MXU scale buffer (W_LO, W_HI, or A).
+  void scale_mx(const Insn &insn, Array &a) {
+    const uint32_t sk = (cp::rd(insn) & MX_SCALE_KIND) >> 3;
     values([&](const Host &host) {
       const uint32_t lanes = host.lanes();
+      auto &buf = a.values.mx_scale_buf[sk];
+      buf.assign(lanes, std::vector<uint8_t>(insn.vl));
+      for (uint32_t lane = 0; lane < lanes; lane++)
+        for (uint32_t i = 0; i < insn.vl; i++) buf[lane][i] = get<uint8_t>(host, lane, cp::rs2(insn), i);
+    });
+  }
+  // vmatprep_mx holds the upper N-column half of an MXFP4 weight block and its E8M0 scales (from W_HI scale buffer at rs1).
+  void prep_mx(const Insn &insn, Array &a) {
+    const uint32_t blocks = insn.vl / MX_WORDS;
+    a.state.held[WEIGHTS] = true, a.state.rows[WEIGHTS] = blocks * MX_BLOCK_K, a.state.kind[WEIGHTS] = KIND_MXFP4;
+    values([&](const Host &host) {
+      const uint32_t lanes = host.lanes();
+      const uint64_t kb = host.xreg(cp::rs1(insn));
       a.values.upper_mx.resize(lanes);
-      a.values.upper_mx_scale.resize(lanes);
+      for (uint32_t block = 0; block < blocks; block++) a.values.upper_mx_scale[block].resize(lanes);
       for (uint32_t lane = 0; lane < lanes; lane++) {
-        a.values.upper_mx[lane] = mx_lane_row(host, lane, cp::rs2(insn));
-        a.values.upper_mx_scale[lane] = get<uint8_t>(host, lane, cp::rs1(insn), 0);
+        a.values.upper_mx[lane] = mx_lane_row(host, lane, cp::rs2(insn), blocks);
+        for (uint32_t block = 0; block < blocks; block++)
+          a.values.upper_mx_scale[block][lane] = mx_scale_at(a.values, SCALE_W_HI, lane, kb + block);
       }
     });
   }
-  // vmatpush_mx stages a K=32 MXFP4 weight block and its E8M0 scales for all columns.
+  // vmatpush_mx stages a K=32/64 MXFP4 weight block and its E8M0 scales (from W_LO scale buffer at rs1) for all columns.
   void push_mx(const Insn &insn, Array &a) {
+    const uint32_t blocks = insn.vl / MX_WORDS;
     values([&](const Host &host) {
       Values &v = a.values;
       const uint32_t lanes = host.lanes(), width = registers_ * lanes;
+      const uint64_t kb = host.xreg(cp::rs1(insn));
       v.staged_mx.resize(width);
-      v.staged_mx_scale.resize(width);
+      for (uint32_t block = 0; block < blocks; block++) v.staged_mx_scale[block].resize(width);
       for (uint32_t column = 0; column < width; column++) {
-        v.staged_mx[column] = column < lanes ? mx_lane_row(host, column, cp::rs2(insn)) : std::move(v.upper_mx[column - lanes]);
-        v.staged_mx_scale[column] = column < lanes ? get<uint8_t>(host, column, cp::rs1(insn), 0) : v.upper_mx_scale[column - lanes];
+        v.staged_mx[column] = column < lanes ? mx_lane_row(host, column, cp::rs2(insn), blocks) : std::move(v.upper_mx[column - lanes]);
+        for (uint32_t block = 0; block < blocks; block++)
+          v.staged_mx_scale[block][column] = column < lanes ? mx_scale_at(v, SCALE_W_LO, column, kb + block)
+                                                            : v.upper_mx_scale[block][column - lanes];
       }
     });
-    a.state.held[WEIGHTS] = false, a.state.pushed_mx = true;
+    a.state.held[WEIGHTS] = false, a.state.pushed_mx = true, a.state.staged_mx_blocks = blocks;
   }
   // vmatmul_mx optionally latches staged MXFP4 weights/scales, then enqueues `lanes_` FP32 result rows.
   void matmul_mx(const Insn &insn, Array &a) {
     const bool latch = cp::rd(insn) & MX_LATCH;
     const bool hold = cp::rd(insn) & MX_HOLD;
-    const uint32_t word = std::min<uint32_t>(lanes_, word_a_cycle_ ? MX_LINE_ROWS : 1);
+    const uint32_t blocks = insn.vl / MX_WORDS;
+    const uint32_t word = std::min<uint32_t>(lanes_, word_a_cycle_ ? MX_LINE_ROWS / blocks : 1);
     values([&](const Host &) {
-      if (latch) a.values.active_mx = a.values.staged_mx, a.values.active_mx_scale = a.values.staged_mx_scale;
+      if (latch) {
+        a.values.active_mx = a.values.staged_mx;
+        std::copy(a.values.staged_mx_scale, a.values.staged_mx_scale + MX_MAX_BLOCKS, a.values.active_mx_scale);
+      }
     });
     for (uint32_t row = 0; row < lanes_; row++) {
       Input in{row % word ? 0u : std::min<uint32_t>(word, lanes_ - row), {false, {}, hold}};
@@ -554,19 +608,24 @@ class Mxu : public Component {
       if (!a.input.push(std::move(in))) std::abort();
     }
     a.state.latched_mx |= latch;
+    if (latch) a.state.active_mx_blocks = a.state.staged_mx_blocks;
   }
-  // Row `row` (= lane `row`) of a vmatmul_mx: K=32 E2M1 dot per column, scaled by A and B E8M0 scales.
+  // Row `row` (= lane `row`) of a vmatmul_mx: K=32/64 E2M1 dot per column, scaled by A (from A scale buffer at rs1) and B E8M0 scales.
   std::vector<uint32_t> output_mx(const Host &host, const Insn &insn, Array &array, uint32_t row, bool hold) const {
     Values &v = array.values;
-    const uint32_t lanes = host.lanes(), width = registers_ * lanes;
+    const uint32_t lanes = host.lanes(), width = registers_ * lanes, blocks = insn.vl / MX_WORDS;
+    const uint64_t kb = host.xreg(cp::rs1(insn));
     if (v.acc_mx.empty()) v.acc_mx.assign(lanes, Row(width, 0.0f));
-    const Row a_row = mx_lane_row(host, row, cp::rs2(insn));
-    const uint8_t sa = get<uint8_t>(host, row, cp::rs1(insn), 0);
+    const Row a_row = mx_lane_row(host, row, cp::rs2(insn), blocks);
     std::vector<uint32_t> out(hold ? 0 : width);
     for (uint32_t column = 0; column < width; column++) {
-      float sum = 0;
-      for (uint32_t k = 0; k < MX_BLOCK_K; k++) sum = multiply_add(sum, a_row[k], v.active_mx[column][k]);
-      v.acc_mx[row][column] += e8m0_scale(sum, sa, v.active_mx_scale[column]);
+      for (uint32_t block = 0; block < blocks; block++) {
+        const uint8_t sa = mx_scale_at(v, SCALE_A, row, kb + block);
+        float sum = 0;
+        for (uint32_t k = 0; k < MX_BLOCK_K; k++)
+          sum = multiply_add(sum, a_row[block * MX_BLOCK_K + k], v.active_mx[column][block * MX_BLOCK_K + k]);
+        v.acc_mx[row][column] += e8m0_scale(sum, sa, v.active_mx_scale[block][column]);
+      }
       if (!hold) {
         std::memcpy(&out[column], &v.acc_mx[row][column], sizeof(float));
         v.acc_mx[row][column] = 0.0f;

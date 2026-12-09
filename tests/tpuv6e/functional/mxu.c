@@ -10,7 +10,7 @@
 kernel_with k_mxu_matmul_32, k_mxu_push_32, k_mxu_prep_32, k_mxu_pop_32, k_mxu_push_16;
 kernel_with k_mxu_matmul_32_a1, k_mxu_push_32_a1, k_mxu_prep_32_a1, k_mxu_pop_32_a1, k_mxu_matmul_32_a2;
 kernel_with k_mxu_matmul_32_e5m2, k_mxu_push_32_e5m2, k_mxu_prep_32_e5m2;
-kernel_with k_mxu_matmul_mx, k_mxu_push_mx, k_mxu_prep_mx;
+kernel_with k_mxu_scale_mx, k_mxu_matmul_mx, k_mxu_push_mx, k_mxu_prep_mx;
 // The array the helpers below work on: its kernels, and the weights it holds as this program models them.
 static unsigned array_on;
 static kernel_with *const matmuls[] = {k_mxu_matmul_32, k_mxu_matmul_32_a1, k_mxu_matmul_32_e5m2};
@@ -202,14 +202,14 @@ static int refused(const char *which) {
     k_vpop(0, spad(0, OUT), 1, ADDED, 0);
   } else if (!strcmp(which, "array")) {     // a vmatmul for array 2 on a machine of two
     k_mxu_matmul_32_a2(spad(0, IN), 0, 1, SINGLE, 0);
-  } else if (!strcmp(which, "mx-vl")) {     // MXFP4 block with vl != 4
-    k_mxu_prep_mx(spad(0, IN), spad(0, SCALE_IN), 2, 0, 0);
+  } else if (!strcmp(which, "mx-vl")) {     // MXFP4 block with vl != 4 or 8
+    k_mxu_prep_mx(spad(0, IN), 0, 2, 0, 0);
   } else if (!strcmp(which, "mx-push")) {   // vmatpush_mx without vmatprep_mx
-    k_mxu_push_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0);
+    k_mxu_push_mx(spad(0, IN), 0, 4, 0, 0);
   } else if (!strcmp(which, "mx-latch")) {  // vmatmul_mx LATCH=0 before any latch
-    k_mxu_matmul_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0);
+    k_mxu_matmul_mx(spad(0, IN), 0, 4, 0, 0);
   } else if (!strcmp(which, "mx-rd4")) {    // vmatpush_mx with reserved rd[4] set
-    k_mxu_push_mx(spad(0, IN), spad(0, SCALE_IN), 4, 16, 0);
+    k_mxu_push_mx(spad(0, IN), 0, 4, 16, 0);
   }
   puts("it ran");
   return 0;
@@ -386,13 +386,16 @@ static void place_mx(const uint8_t (*packed)[16], const uint8_t *scales, unsigne
 }
 static void mx_push_block(const uint8_t (*b)[16], const uint8_t *sb) {
   place_mx(b, sb, LANES);
-  if (k_mxu_prep_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0) != 4) puts("vmatprep_mx did not take 4 words");
+  k_mxu_scale_mx(spad(0, SCALE_IN), 0, 1, 8, 0);
+  if (k_mxu_prep_mx(spad(0, IN), 0, 4, 0, 0) != 4) puts("vmatprep_mx did not take 4 words");
   place_mx(b, sb, 0);
-  if (k_mxu_push_mx(spad(0, IN), spad(0, SCALE_IN), 4, 0, 0) != 4) puts("vmatpush_mx did not take 4 words");
+  k_mxu_scale_mx(spad(0, SCALE_IN), 0, 1, 0, 0);
+  if (k_mxu_push_mx(spad(0, IN), 0, 4, 0, 0) != 4) puts("vmatpush_mx did not take 4 words");
 }
 static void mx_matmul_block(const uint8_t (*a)[16], const uint8_t *sa, unsigned latch) {
   place_mx(a, sa, 0);
-  if (k_mxu_matmul_mx(spad(0, IN), spad(0, SCALE_IN), 4, latch ? 16 : 0, 0) != 4)
+  k_mxu_scale_mx(spad(0, SCALE_IN), 0, 1, 16, 0);
+  if (k_mxu_matmul_mx(spad(0, IN), 0, 4, latch ? 16 : 0, 0) != 4)
     puts("vmatmul_mx did not take 4 words");
 }
 static void mx_pop_block(float out[LANES][WIDTH]) {
@@ -510,10 +513,66 @@ static int mxfp4(void) {
   return wrong != 0;
 }
 
+static void place_mx2(const uint8_t (*p0)[16], const uint8_t (*p1)[16], const uint8_t *s0, const uint8_t *s1,
+                      unsigned first) {
+  for (unsigned lane = 0; lane < LANES; lane++) {
+    memcpy(spad(lane, IN), p0[first + lane], 16);
+    memcpy(spad(lane, IN + 16), p1[first + lane], 16);
+    ((uint8_t *)spad(lane, SCALE_IN))[0] = s0[first + lane];
+    ((uint8_t *)spad(lane, SCALE_IN))[1] = s1[first + lane];
+  }
+}
+
+// On a machine of two arrays, the MXFP4 split of K: each array computes K = 64 (two blocks, vl = 8) with its own
+// tile scales (vmatscale_mx), and one vpop of [3] from array 0 sums both arrays.
+static int arrays_add_mxfp4(void) {
+  uint8_t a[2][2][LANES][16], b[2][2][WIDTH][16], sa[2][2][LANES], sb[2][2][WIDTH];
+  float got[LANES][WIDTH], want[LANES][WIDTH];
+  for (unsigned t = 0; t < 2; t++)
+    for (unsigned k = 0; k < 2; k++) {
+      for (unsigned m = 0; m < LANES; m++) {
+        sa[t][k][m] = (uint8_t)(125 + random_below(6));
+        for (unsigned j = 0; j < 16; j++) a[t][k][m][j] = (uint8_t)random_below(256);
+      }
+      for (unsigned n = 0; n < WIDTH; n++) {
+        sb[t][k][n] = (uint8_t)(125 + random_below(6));
+        for (unsigned j = 0; j < 16; j++) b[t][k][n][j] = (uint8_t)random_below(256);
+      }
+    }
+  for (unsigned arr = 0; arr < 2; arr++) {
+    place_mx2(b[arr][0], b[arr][1], sb[arr][0], sb[arr][1], LANES);
+    k_mxu_scale_mx(spad(0, SCALE_IN), 0, 2, 8 | arr, 0);
+    k_mxu_prep_mx(spad(0, IN), 0, 8, arr, 0);
+    place_mx2(b[arr][0], b[arr][1], sb[arr][0], sb[arr][1], 0);
+    k_mxu_scale_mx(spad(0, SCALE_IN), 0, 2, 0 | arr, 0);
+    k_mxu_push_mx(spad(0, IN), 0, 8, arr, 0);
+    place_mx2(a[arr][0], a[arr][1], sa[arr][0], sa[arr][1], 0);
+    k_mxu_scale_mx(spad(0, SCALE_IN), 0, 2, 16 | arr, 0);
+    k_mxu_matmul_mx(spad(0, IN), 0, 8, 16 | arr, 0);
+  }
+  for (unsigned half = 0; half < 2; half++) {
+    k_vpop(0, spad(0, OUT), LANES, (half ? UPPER : 0) | ADDED, 0);
+    for (unsigned lane = 0; lane < LANES; lane++)
+      for (unsigned row = 0; row < LANES; row++)
+        got[row][half * LANES + lane] = *(float *)spad(lane, OUT + 4 * row);
+  }
+  for (unsigned m = 0; m < LANES; m++)
+    for (unsigned n = 0; n < WIDTH; n++)
+      want[m][n] =
+          (mx_ref(a[0][0][m], sa[0][0][m], b[0][0][n], sb[0][0][n]) +
+           mx_ref(a[0][1][m], sa[0][1][m], b[0][1][n], sb[0][1][n])) +
+          (mx_ref(a[1][0][m], sa[1][0][m], b[1][0][n], sb[1][0][n]) +
+           mx_ref(a[1][1][m], sa[1][1][m], b[1][1][n], sb[1][1][n]));
+  const unsigned wrong = mx_check(got, want, "arrays-add-mxfp4");
+  printf("mxu arrays added (mxfp4): %u of %u elements as the formula says\n", checked - wrong, checked);
+  return wrong != 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "arrays")) return arrays();
   if (argc == 2 && !strcmp(argv[1], "arrays-add")) return arrays_add(BF16);
   if (argc == 2 && !strcmp(argv[1], "arrays-add-int8")) return arrays_add(INT8);
+  if (argc == 2 && !strcmp(argv[1], "arrays-add-mxfp4")) return arrays_add_mxfp4();
   if (argc == 2 && !strcmp(argv[1], "int8")) return int8();
   if (argc == 2 && !strcmp(argv[1], "e4m3")) return fp8(E4M3);
   if (argc == 2 && !strcmp(argv[1], "e5m2")) return array_on = 2, fp8(E5M2);
